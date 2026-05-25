@@ -12,7 +12,29 @@ import mlx.core as mx
 from tqdm.auto import tqdm
 from scipy.sparse import csr_matrix
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-SEQ_LENS = np.arange(16, 128, 16).tolist() + np.arange(128, 512, 32).tolist() + [512]
+_BASE_SEQ_LENS = np.arange(16, 128, 16).tolist() + np.arange(128, 512, 32).tolist() + [512]
+SEQ_LENS = _BASE_SEQ_LENS
+
+
+def sequence_lengths(max_length: int) -> list[int]:
+    """Return padding buckets up to ``max_length``.
+
+    Historically the runner used a module-level ``SEQ_LENS`` list capped at
+    512. That works for most registry entries, but BGE-M3 advertises an 8192
+    token window. Bucket generation must therefore follow the loaded model's
+    configured max length instead of a fixed process-global cap.
+    """
+    max_length = int(max_length)
+    if max_length <= 0:
+        raise ValueError(f"max_length must be positive, got {max_length!r}")
+
+    buckets = {seq_len for seq_len in _BASE_SEQ_LENS if seq_len <= max_length}
+    buckets.add(max_length)
+
+    if max_length > 512:
+        buckets.update(range(1024, max_length + 1, 512))
+
+    return sorted(buckets)
 
 def pool(
     pooling_strategy: Literal["mean", "cls", "first", "max"],
@@ -88,6 +110,7 @@ class EmbeddingModel:
         self.pooling_strategy = pooling_strategy
         self.normalize = normalize
         self.max_length = max_length
+        self.seq_lens = sequence_lengths(max_length)
 
         self.apply_ln = apply_ln
 
@@ -239,13 +262,24 @@ class EmbeddingModel:
         reverse_indices = np.argsort(sorted_indices)
         sorted_lengths = np.array(lengths[sorted_indices])
         # round sorted lengths to nearest SEQ_LEN
-        sorted_lengths = np.array([
-            [x for x in SEQ_LENS if x >= l][0] for l in sorted_lengths
-        ])
+        sorted_lengths = np.array([self._round_sequence_length(l) for l in sorted_lengths])
         return {
             k: tokens[k][sorted_indices, :]
             for k in tokens
         }, reverse_indices, sorted_lengths
+
+    def _round_sequence_length(self, length: int) -> int:
+        """
+        Round a tokenized input length to the nearest configured padding
+        bucket.
+        """
+        length = int(length)
+        for seq_len in self.seq_lens:
+            if seq_len >= length:
+                return seq_len
+        raise ValueError(
+            f"Tokenized input length {length} exceeds max_length={self.max_length}"
+        )
     
     def _pad_array(
         self, 
@@ -270,7 +304,7 @@ class EmbeddingModel:
         tensor_batch = {}
         pad_id = self.tokenizer.pad_token_id
         longest = int(max(ak.num(batch["input_ids"], axis=1)))
-        longest = SEQ_LENS[np.argmax(np.array(SEQ_LENS) > longest)]
+        longest = self._round_sequence_length(longest)
         for k in ["input_ids", "attention_mask", "token_type_ids"]:
             if k not in batch:
                 continue
@@ -296,7 +330,7 @@ class EmbeddingModel:
         # print("lengths:", Counter(lengths))
         output_embeddings = []
         pbar = tqdm(total=len(sentences), disable=not show_progress)
-        for seq_len in sorted(SEQ_LENS, reverse=True): # biggest first
+        for seq_len in sorted(set(lengths.tolist()), reverse=True): # biggest first
             pbar.set_postfix({"seq_len": seq_len})
             # create chunk of all sentences with length == seq_len
             chunk = {
